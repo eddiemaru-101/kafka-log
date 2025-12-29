@@ -21,7 +21,9 @@ class User:
         current_state: UserState = UserState.MAIN_PAGE,
         current_content_id: Optional[str] = None,
         current_episode_id: Optional[str] = None,
-        activity_level: Optional[ActivityLevel] = None
+        activity_level: Optional[ActivityLevel] = None,
+        first_login_hour: Optional[int] = None,
+        subscription_start_date: Optional[date] = None
     ):
         self.user_id = user_id
         self.is_subscribed = is_subscribed
@@ -40,6 +42,12 @@ class User:
         # 패턴 재생 중 차단 시간 (contents-start 패턴 재생 중에는 다른 이벤트 발생 방지)
         self.blocked_until: Optional[datetime] = None
 
+        # 첫 로그인 시간대 (0-23 사이의 값, None이면 아직 할당 안됨)
+        self.first_login_hour = first_login_hour
+
+        # 구독 시작일 (구독자인 경우에만 값이 있음)
+        self.subscription_start_date = subscription_start_date
+
 
 class UserSelector:
     """
@@ -51,14 +59,16 @@ class UserSelector:
     - UserEventController로부터 받은 상태값으로 유저 상태 업데이트
     """
 
-    def __init__(self, config: dict, db_client: 'DBClient'):
+    def __init__(self, config: dict, db_client: 'DBClient', date_generator=None):
         """
         Args:
             config: config.toml 전체 dict
             db_client: DB 작업용 클라이언트
+            date_generator: LogDateGenerator 객체 (첫 로그인 시간 결정용)
         """
         self.config = config
         self.db_client = db_client
+        self.date_generator = date_generator
 
         # DAU (Daily Active Users)
         self.dau = config["date_generator"]["dau"]
@@ -117,9 +127,12 @@ class UserSelector:
                 return user, UserState.MAIN_PAGE
 
             # blocked_until이 설정되지 않았거나 이미 지난 유저만 선택 가능
+            # 추가: 첫 로그인 시간대가 현재 시간 이하인 유저만 선택 가능
+            current_hour = timestamp.hour
             available_users = {
                 uid: u for uid, u in self.daily_users.items()
-                if u.blocked_until is None or u.blocked_until <= timestamp
+                if (u.blocked_until is None or u.blocked_until <= timestamp)
+                and (u.has_logged_in_today or u.first_login_hour is None or u.first_login_hour <= current_hour)
             }
 
             # 선택 가능한 유저가 없으면 신규 생성
@@ -144,10 +157,12 @@ class UserSelector:
         """
         user.current_state = next_state
 
-        # USER_OUT 상태면 daily_users 풀에서 제거
+        # USER_OUT 상태면 NOT_LOGGED_IN으로 변경 (하루 중 재로그인 가능하도록)
         if next_state == UserState.USER_OUT:
-            if user.user_id in self.daily_users:
-                del self.daily_users[user.user_id]
+            user.current_state = UserState.NOT_LOGGED_IN
+            user.has_logged_in_today = False  # 재로그인 시 access-in 발생하도록
+            # daily_users 풀에 유지 (삭제하지 않음)
+            self.daily_users[user.user_id] = user
         else:
             # 그 외 상태면 daily_users 풀에 추가/업데이트
             self.daily_users[user.user_id] = user
@@ -183,11 +198,18 @@ class UserSelector:
         # User 객체 생성 및 daily_users에 추가
         # 일별 로드 시 모든 유저는 NOT_LOGGED_IN 상태로 시작
         for user_data in users_data:
+            # 첫 로그인 시간대 할당 (date_generator가 있으면 가중치 기반, 없으면 None)
+            first_login_hour = None
+            if self.date_generator:
+                first_login_hour = self.date_generator.get_first_login_hour()
+
             user = User(
                 user_id=user_data["user_id"],
                 is_subscribed=user_data["is_subscribed"],
                 current_state=UserState.NOT_LOGGED_IN,  # 로그인 전 상태로 시작
-                activity_level=self._assign_activity_level()
+                activity_level=self._assign_activity_level(),
+                first_login_hour=first_login_hour,
+                subscription_start_date=user_data.get("subscription_start_date")
             )
             user.has_logged_in_today = False  # 오늘 아직 로그인 안함
             self.daily_users[user.user_id] = user
@@ -200,11 +222,17 @@ class UserSelector:
         """신규 유저 생성 (DB에 INSERT)"""
         user_id = self.db_client.create_new_user(signup_date=signup_date)
 
+        # 첫 로그인 시간대 할당 (date_generator가 있으면 가중치 기반, 없으면 None)
+        first_login_hour = None
+        if self.date_generator:
+            first_login_hour = self.date_generator.get_first_login_hour()
+
         user = User(
             user_id=user_id,
             is_subscribed=False,
             current_state=UserState.NOT_LOGGED_IN,  # 로그인 전 상태로 시작
-            activity_level=self._assign_activity_level()
+            activity_level=self._assign_activity_level(),
+            first_login_hour=first_login_hour
         )
         user.has_logged_in_today = False  # 신규 유저도 아직 로그인 안함
 

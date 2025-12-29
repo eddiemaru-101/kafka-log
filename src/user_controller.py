@@ -1,5 +1,7 @@
 import random
 from typing import Tuple, Optional
+from datetime import date, datetime
+from dateutil.relativedelta import relativedelta
 
 # schemas에서 Enum 가져오기
 from schemas.enum import (
@@ -33,8 +35,61 @@ class UserEventController:
         
         # 상태별 전이 확률 (config에서 읽거나 기본값 사용)
         self.state_transitions = self._load_state_transitions()
-        
+
+        # 구독 경과 기간별 행동 패턴 설정
+        self.subscription_behavior = self.config.get("subscription_behavior", {})
+
         print(f"✅ UserEventController 초기화 완료")
+
+    def _get_subscription_months(self, subscription_start_date: Optional[date], current_date: date) -> int:
+        """
+        구독 경과 개월 수 계산
+
+        Args:
+            subscription_start_date: 구독 시작일
+            current_date: 현재 날짜 (로그 타임스탬프의 date)
+
+        Returns:
+            경과 개월 수 (0, 1, 2, ...)
+        """
+        if subscription_start_date is None:
+            return 0
+
+        # relativedelta를 사용하여 정확한 개월 수 계산
+        delta = relativedelta(current_date, subscription_start_date)
+        months = delta.years * 12 + delta.months
+
+        return months
+
+    def _get_click_multiplier(self, subscription_months: int) -> float:
+        """
+        구독 경과 개월에 따른 contents-click multiplier 반환
+
+        Args:
+            subscription_months: 구독 경과 개월 수
+
+        Returns:
+            multiplier 값 (0.7 ~ 1.3)
+        """
+        if not self.subscription_behavior:
+            return 1.0  # 설정 없으면 기본값
+
+        # 신규 구독자 (0-2개월)
+        new_months = self.subscription_behavior.get("new_subscriber_months", [0, 2])
+        if new_months[0] <= subscription_months <= new_months[1]:
+            return self.subscription_behavior.get("new_subscriber_click_multiplier", 1.3)
+
+        # 활성 구독자 (3-5개월)
+        active_months = self.subscription_behavior.get("active_subscriber_months", [3, 5])
+        if active_months[0] <= subscription_months <= active_months[1]:
+            return self.subscription_behavior.get("active_subscriber_click_multiplier", 1.0)
+
+        # 장기 구독자 (6개월+)
+        long_months = self.subscription_behavior.get("long_subscriber_months", [6, 999])
+        if subscription_months >= long_months[0]:
+            return self.subscription_behavior.get("long_subscriber_click_multiplier", 0.7)
+
+        return 1.0  # 기본값
 
     def _load_state_transitions(self) -> dict:
         """
@@ -79,7 +134,8 @@ class UserEventController:
     def select_event(
         self,
         user,
-        current_state: UserState
+        current_state: UserState,
+        timestamp: datetime = None
     ) -> Tuple[Optional[str], UserState, Optional[dict]]:
         """
         유저 상태 기반 다음 이벤트 선택
@@ -87,6 +143,7 @@ class UserEventController:
         Args:
             user: User 객체
             current_state: 현재 유저 상태
+            timestamp: 현재 타임스탬프 (구독 경과 기간 계산용)
 
         Returns:
             (event_type, next_state, additional_data)
@@ -97,7 +154,7 @@ class UserEventController:
             return "access-in", UserState.MAIN_PAGE, None
 
         if current_state == UserState.MAIN_PAGE:
-            return self._handle_main_page(user.is_subscribed)
+            return self._handle_main_page(user, timestamp)
 
         elif current_state == UserState.CONTENT_PAGE:
             return self._handle_content_page(user.is_subscribed, user.activity_level)
@@ -110,14 +167,43 @@ class UserEventController:
         
         
 
-    def _handle_main_page(self, is_subscribed: bool) -> Tuple[str, UserState, Optional[dict]]:
-        """MAIN_PAGE 상태 처리"""
-        
-        if is_subscribed:
-            probs = self.state_transitions["MAIN_PAGE"]["subscribed"]
+    def _handle_main_page(self, user, timestamp: Optional[datetime] = None) -> Tuple[str, UserState, Optional[dict]]:
+        """
+        MAIN_PAGE 상태 처리 (구독 경과 기간에 따라 contents-click 확률 동적 조정)
+
+        Args:
+            user: User 객체
+            timestamp: 현재 타임스탬프
+        """
+
+        if user.is_subscribed:
+            probs = dict(self.state_transitions["MAIN_PAGE"]["subscribed"])  # 복사본 생성
+
+            # 구독자인 경우 경과 기간에 따라 contents-click 확률 조정
+            if timestamp and user.subscription_start_date:
+                current_date = timestamp.date() if isinstance(timestamp, datetime) else timestamp
+                subscription_months = self._get_subscription_months(user.subscription_start_date, current_date)
+                click_multiplier = self._get_click_multiplier(subscription_months)
+
+                # contents-click 확률 조정
+                original_click = probs.get("contents-click", 0.53)
+                adjusted_click = original_click * click_multiplier
+
+                # 다른 확률들을 정규화하여 합계를 1.0으로 유지
+                other_events = {k: v for k, v in probs.items() if k != "contents-click"}
+                other_sum = sum(other_events.values())
+                remaining_prob = 1.0 - adjusted_click
+
+                # 정규화
+                if other_sum > 0:
+                    normalize_factor = remaining_prob / other_sum
+                    for key in other_events:
+                        probs[key] = other_events[key] * normalize_factor
+
+                probs["contents-click"] = adjusted_click
         else:
             probs = self.state_transitions["MAIN_PAGE"]["not_subscribed"]
-        
+
         # 가중치 기반 랜덤 선택
         event = random.choices(
             list(probs.keys()),
@@ -190,6 +276,15 @@ class UserEventController:
 
         elif event == "review-review":
             return "review-review", UserState.MAIN_PAGE, None
+
+        elif event == "subscription-start":
+            return "subscription-start", UserState.MAIN_PAGE, {"update_subscription": True}
+
+        elif event == "subscription-stop":
+            return "subscription-stop", UserState.MAIN_PAGE, {"update_subscription": False}
+
+        elif event == "access-out":
+            return "access-out", UserState.USER_OUT, None
 
         else:
             # 알 수 없는 이벤트는 MAIN_PAGE로

@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from dotenv import load_dotenv
 import random
 import string
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import uuid
 
 
@@ -190,7 +190,7 @@ class DBClient:
             limit: 가져올 유저 수 (DAU)
 
         Returns:
-            유저 정보 리스트 [{"user_id": 1, "is_subscribed": True}, ...]
+            유저 정보 리스트 [{"user_id": 1, "is_subscribed": True, "subscription_start_date": date(...)}, ...]
         """
         with self.get_connection() as conn:
             if self.db_type == "mysql":
@@ -207,7 +207,8 @@ class DBClient:
                     CASE
                         WHEN u.subscription_status = 'active' THEN 1
                         ELSE 0
-                    END AS is_subscribed
+                    END AS is_subscribed,
+                    u.subscription_start_date
                 FROM users u
                 WHERE u.account_status = 'active'
                 ORDER BY {random_func}
@@ -220,6 +221,16 @@ class DBClient:
             else:  # sqlite
                 rows = cursor.fetchall()
                 users = [dict(row) for row in rows]
+
+            # subscription_start_date를 문자열에서 date 객체로 변환
+            for user in users:
+                if user.get("subscription_start_date"):
+                    # SQLite는 날짜를 문자열로 저장 (YYYY-MM-DD 형식)
+                    date_str = user["subscription_start_date"]
+                    if isinstance(date_str, str):
+                        user["subscription_start_date"] = datetime.strptime(date_str, "%Y-%m-%d").date()
+                else:
+                    user["subscription_start_date"] = None
 
             cursor.close()
 

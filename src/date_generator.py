@@ -201,20 +201,20 @@ class LogDateGenerator:
     def _parse_hour_distribution(self, hour_dist: dict) -> list:
         """
         시간대별 가중치를 24시간 배열로 변환
-        
+
         Args:
             hour_dist: {"0-6": 0.05, "6-9": 0.10, ...}
-        
+
         Returns:
             24개 요소의 가중치 리스트
         """
         hour_weights = [0.0] * 24  # [0.0, 0.0, 0.0, ..., 0.0]  # 총 24개
-        
+
         for time_range, weight in hour_dist.items():  # ex) time_range = "0-6", weight = 0.05
             start, end = map(int, time_range.split('-'))  # start = 0, end = 6
             hours_in_range = end - start    # hours_in_range = 6 (0,1,2,3,4,5)
             weight_per_hour = weight / hours_in_range  # weight_per_hour = 0.05 / 6 ≈ 0.0083333333
-            
+
             for hour in range(start, end):
                 hour_weights[hour] = weight_per_hour
                 #hour_weights[0] = 0.00833
@@ -223,7 +223,7 @@ class LogDateGenerator:
                 #hour_weights[3] = 0.00833
                 #hour_weights[4] = 0.00833
                 #hour_weights[5] = 0.00833
-        
+
         return hour_weights
         # hour_weights = [
         #   0.00833,  # 0
@@ -251,3 +251,42 @@ class LogDateGenerator:
         #   0.075,    # 22 (0.15 / 2)
         #   0.075     # 23
         #   ]
+
+
+    def get_first_login_hour(self) -> int:
+        """
+        첫 로그인 시간대를 가중치 기반으로 랜덤 선택
+
+        Returns:
+            0-23 사이의 시간(hour)
+
+        사용처:
+            UserSelector에서 사용자의 첫 로그인 시간을 결정할 때 사용
+        """
+        # 첫 로그인 시간대 가중치 로딩
+        if "date_generator" in self.config:
+            first_login_dist = self.config["date_generator"].get("first_login_hour_distribution", {})
+            if first_login_dist:
+                hour_weights = self._parse_hour_distribution(first_login_dist)
+            else:
+                # first_login_hour_distribution이 없으면 일반 hour_distribution 사용
+                hour_dist = self.config["date_generator"].get("hour_distribution", {})
+                hour_weights = self._parse_hour_distribution(hour_dist) if hour_dist else [1/24] * 24
+        else:
+            # config에 date_generator가 없으면 균등 분포
+            hour_weights = [1/24] * 24
+
+        # 가중치 정규화
+        total_weight = sum(hour_weights)
+        if total_weight == 0:
+            # 모든 가중치가 0이면 균등 분포
+            hour_weights = [1/24] * 24
+            total_weight = 1.0
+
+        normalized_weights = [w / total_weight for w in hour_weights]
+
+        # 시간대 선택
+        hours = list(range(24))
+        selected_hour = random.choices(hours, weights=normalized_weights, k=1)[0]
+
+        return selected_hour

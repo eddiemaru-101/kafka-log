@@ -40,7 +40,7 @@ def main():
     print("✅ DB Client 초기화 완료")
 
     date_generator = LogDateGenerator(config)
-    user_selector = UserSelector(config, db_client)
+    user_selector = UserSelector(config, db_client, date_generator)
     user_event_controller = UserEventController(config)
     log_contents = LogContents(config, db_client)
     log_sink = LogSink(config)
@@ -147,7 +147,8 @@ def run_batch_mode(
             # (user_controller가 첫 로그인 시 access-in을 자동으로 반환)
             event_type, next_state, additional_data = user_event_controller.select_event(
                 user=user,
-                current_state=current_state
+                current_state=current_state,
+                timestamp=timestamp
             )
 
             # Stage 4: 로그 내용 생성 (DB 조회 포함)
@@ -239,7 +240,8 @@ def run_streaming_mode(
             # (user_controller가 첫 로그인 시 access-in을 자동으로 반환)
             event_type, next_state, additional_data = user_event_controller.select_event(
                 user=user,
-                current_state=current_state
+                current_state=current_state,
+                timestamp=timestamp
             )
 
             # Stage 4: 로그 내용 생성
