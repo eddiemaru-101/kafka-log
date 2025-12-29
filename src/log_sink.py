@@ -61,21 +61,32 @@ class LogSink:
         self.kinesis_region = sink_config.get("kinesis_region", "ap-northeast-2")
         self.aws_profile = sink_config.get("aws_profile", None)  # AWS CLI Profile
 
+        # AWS Parameter Store 설정
+        self.partition_key_parameter_name = sink_config.get("partition_key_parameter_name", "/kinesis/partition-key")
+
         # Kinesis 재시도 설정
         self.max_retries = sink_config.get("max_retries", 3)
         self.initial_backoff_ms = sink_config.get("initial_backoff_ms", 100)
         self.max_backoff_ms = sink_config.get("max_backoff_ms", 5000)
 
-        # Kinesis client 초기화 (kinesis 모드일 때만)
+        # Kinesis client 및 SSM client 초기화 (kinesis 모드일 때만)
         self.kinesis_client = None
+        self.ssm_client = None
+        self.partition_key_type = "user_id"  # 기본값
+
         if self.sink_type == "kinesis":
             # AWS Profile이 지정된 경우 session 사용
             if self.aws_profile:
                 session = boto3.Session(profile_name=self.aws_profile)
                 self.kinesis_client = session.client('kinesis', region_name=self.kinesis_region)
+                self.ssm_client = session.client('ssm', region_name=self.kinesis_region)
             else:
                 # Profile 미지정 시 기본 인증 방법 사용 (환경 변수, IAM Role 등)
                 self.kinesis_client = boto3.client('kinesis', region_name=self.kinesis_region)
+                self.ssm_client = boto3.client('ssm', region_name=self.kinesis_region)
+
+            # Parameter Store에서 파티션 키 타입 가져오기
+            self.partition_key_type = self._get_partition_key_from_parameter_store()
 
         # 시간별 오프셋 카운터 (파일명용)
         self.hourly_offsets: Dict[str, int] = defaultdict(int)
@@ -104,9 +115,69 @@ class LogSink:
         elif self.sink_type == "kinesis":
             print(f"   Kinesis Stream: {self.kinesis_stream_name}")
             print(f"   Kinesis Region: {self.kinesis_region}")
+            print(f"   Partition Key Type: {self.partition_key_type}")
             if self.mode == "streaming-batch":
                 print(f"   Batch Size: {self.batch_size}")
                 print(f"   Batch Timeout: {self.batch_timeout_ms}ms")
+
+
+    def _get_partition_key_from_parameter_store(self) -> str:
+        """
+        AWS Parameter Store에서 파티션 키 필드명 가져오기
+
+        Returns:
+            파티션 키로 사용할 로그 필드명 (예: "user_id", "timestamp", "event_category" 등)
+        """
+        if self.ssm_client is None:
+            print("⚠️  SSM client가 초기화되지 않았습니다. 기본값(user_id) 사용")
+            return "user_id"
+
+        try:
+            response = self.ssm_client.get_parameter(
+                Name=self.partition_key_parameter_name
+            )
+            partition_key_field = response['Parameter']['Value'].strip()
+
+            # 빈 값 체크
+            if not partition_key_field:
+                print(f"⚠️  파티션 키 필드가 비어있습니다. 기본값(user_id) 사용")
+                return "user_id"
+
+            print(f"✅ Parameter Store에서 파티션 키 필드 가져오기 성공: {partition_key_field}")
+            return partition_key_field
+
+        except ClientError as e:
+            error_code = e.response.get('Error', {}).get('Code', '')
+            if error_code == 'ParameterNotFound':
+                print(f"⚠️  Parameter Store에 파라미터가 없습니다: {self.partition_key_parameter_name}. 기본값(user_id) 사용")
+            else:
+                print(f"⚠️  Parameter Store 조회 실패: {e}. 기본값(user_id) 사용")
+            return "user_id"
+        except Exception as e:
+            print(f"⚠️  예상치 못한 오류: {e}. 기본값(user_id) 사용")
+            return "user_id"
+
+
+    def _get_partition_key(self, log_event: Dict[str, Any]) -> str:
+        """
+        로그 이벤트에서 파티션 키 추출
+        partition_key_type 설정에 따라 지정된 필드를 파티션 키로 사용
+
+        Args:
+            log_event: 로그 딕셔너리
+
+        Returns:
+            파티션 키 문자열
+        """
+        # partition_key_type 필드의 값을 가져옴
+        partition_value = log_event.get(self.partition_key_type)
+
+        # 값이 없으면 기본값 사용
+        if partition_value is None:
+            print(f"⚠️  로그에 '{self.partition_key_type}' 필드가 없습니다. 기본값(default) 사용")
+            return "default"
+
+        return str(partition_value)
 
 
     def write(self, log_event: Dict[str, Any]) -> None:
@@ -351,8 +422,8 @@ class LogSink:
             return
 
         try:
-            # user_id를 partition key로 사용 (같은 유저의 로그는 같은 샤드로)
-            partition_key = str(log_event.get("user_id", "default"))
+            # Parameter Store 설정에 따라 파티션 키 결정 (user_id 또는 timestamp)
+            partition_key = self._get_partition_key(log_event)
 
             # JSON을 바이트로 변환
             data = json.dumps(log_event, ensure_ascii=False).encode('utf-8')
@@ -387,7 +458,8 @@ class LogSink:
             # put_records 요청 준비
             records = []
             for log_event in self.kinesis_batch_buffer:
-                partition_key = str(log_event.get("user_id", "default"))
+                # Parameter Store 설정에 따라 파티션 키 결정 (user_id 또는 timestamp)
+                partition_key = self._get_partition_key(log_event)
                 data = json.dumps(log_event, ensure_ascii=False).encode('utf-8')
 
                 records.append({

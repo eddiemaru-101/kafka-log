@@ -8,7 +8,7 @@ timezone = "Asia/Seoul"
 #   - "streaming-single": Kinesis 단일 메시지 전송 (put_record)
 #   - "streaming-batch": Kinesis 배치 메시지 전송 (put_records)
 generation_mode = "batch"
-target_months = ["2025-07"] # 3달치생성시 ["2025-09", "2025-10", "2025-11"]
+target_months = ["2025-12"] # 3달치생성시 ["2025-09", "2025-10", "2025-11"]
 target_mps = 0  # 0이면 제한 없음
 
 
@@ -17,7 +17,7 @@ target_mps = 0  # 0이면 제한 없음
 # ============================================================
 [database]
 # DB 타입 선택: "mysql" (AWS RDS) 또는 "sqlite" (Mock DB)
-db_type = "mysql"
+db_type = "sqlite"
 
 # SQLite 설정 (db_type = "sqlite"일 때 사용)
 sqlite_db_path = "../db/ott_test.db"
@@ -27,8 +27,8 @@ sqlite_db_path = "../db/ott_test.db"
 # [date_generator] - LogDateGenerator 객체에서 사용
 # ============================================================
 [date_generator]
-dau = 10
-logs_per_user_per_day = 10
+dau = 12000
+logs_per_user_per_day = 50
 
 # 요일별 로그 발생 비율 (합계 = 1.0)
 [date_generator.day_of_week_ratio]
@@ -369,6 +369,9 @@ s3_prefix = "raw-userlog"
 kinesis_stream_name = "user-logs-stream" #user-logs-stream-single
 kinesis_region = "ap-northeast-2"
 aws_profile = "team"  # AWS CLI Profile 이름 (예: "default", "my-profile"). 비워두면 환경 변수나 IAM Role 사용
+
+# AWS Parameter Store 설정 (파티션 키 설정을 위한 파라미터)
+partition_key_parameter_name = "/kinesis/partition-key"  # Parameter Store에 저장된 파티션 키 설정 경로 (값: 로그의 필드명. 예: "user_id", "timestamp", "event_category" 등)
 
 # Kinesis 배치 전송 설정 (generation_mode = "streaming-batch"일 때 사용)
 batch_size = 501  # 배치당 최대 레코드 수 (Kinesis API 제한: 최대 500개)
