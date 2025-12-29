@@ -1,0 +1,16 @@
+# Core dependencies
+toml==0.10.2
+pytz==2024.1
+
+# AWS SDK
+boto3==1.35.81
+botocore==1.35.81
+
+# Database
+mysql-connector-python==9.1.0
+
+# Environment variables
+python-dotenv==1.0.1
+
+# Optional: For mock DB (if needed)
+pandas==2.2.3

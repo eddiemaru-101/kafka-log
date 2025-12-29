@@ -229,7 +229,7 @@ class DBClient:
             # {'user_id': 33109, 'is_subscribed': 1}]
     
     
-    def activate_subscription(self, user_id: int, subscription_id: str):
+    def activate_subscription(self, user_id: int, subscription_id: str, log_timestamp: Optional[datetime] = None):
         """
         유저 구독 활성화 (subscription-start 로그 발생 시 호출)
         users 테이블의 subscription_status를 'active'로 변경
@@ -237,30 +237,52 @@ class DBClient:
         Args:
             user_id: 유저 ID
             subscription_id: 구독 상품 ID (예: "s_1")
+            log_timestamp: 로그 발생 시간 (None이면 현재 시간 사용)
         """
         with self.get_connection() as conn:
             cursor = conn.cursor()
             placeholder = "%s" if self.db_type == "mysql" else "?"
 
-            # subscription_status를 'active'로 업데이트
-            # subscription_start_date는 오늘, subscription_end_date는 1개월 후, subscription_id도 저장
-            query = f"""
-                UPDATE users
-                SET subscription_status = 'active',
-                    subscription_start_date = CURRENT_DATE,
-                    subscription_end_date = DATE_ADD(CURRENT_DATE, INTERVAL 1 MONTH),
-                    subscription_id = {placeholder}
-                WHERE user_id = {placeholder}
-            """ if self.db_type == "mysql" else f"""
-                UPDATE users
-                SET subscription_status = 'active',
-                    subscription_start_date = DATE('now'),
-                    subscription_end_date = DATE('now', '+1 month'),
-                    subscription_id = {placeholder}
-                WHERE user_id = {placeholder}
-            """
+            # 로그 발생 시간이 주어진 경우 해당 날짜 사용, 아니면 현재 시간
+            if log_timestamp:
+                start_date = log_timestamp.strftime("%Y-%m-%d")
+                # 1개월 후 계산
+                end_date = (log_timestamp + timedelta(days=30)).strftime("%Y-%m-%d")
+            else:
+                # 기존 방식 (CURRENT_DATE 사용)
+                start_date = None
+                end_date = None
 
-            cursor.execute(query, (subscription_id, user_id))
+            # subscription_status를 'active'로 업데이트
+            if log_timestamp:
+                # 로그 시간 기준으로 업데이트
+                query = f"""
+                    UPDATE users
+                    SET subscription_status = 'active',
+                        subscription_start_date = {placeholder},
+                        subscription_end_date = {placeholder},
+                        subscription_id = {placeholder}
+                    WHERE user_id = {placeholder}
+                """
+                cursor.execute(query, (start_date, end_date, subscription_id, user_id))
+            else:
+                # 시스템 현재 시간 기준 (기존 방식)
+                query = f"""
+                    UPDATE users
+                    SET subscription_status = 'active',
+                        subscription_start_date = CURRENT_DATE,
+                        subscription_end_date = DATE_ADD(CURRENT_DATE, INTERVAL 1 MONTH),
+                        subscription_id = {placeholder}
+                    WHERE user_id = {placeholder}
+                """ if self.db_type == "mysql" else f"""
+                    UPDATE users
+                    SET subscription_status = 'active',
+                        subscription_start_date = DATE('now'),
+                        subscription_end_date = DATE('now', '+1 month'),
+                        subscription_id = {placeholder}
+                    WHERE user_id = {placeholder}
+                """
+                cursor.execute(query, (subscription_id, user_id))
 
             if self.db_type == "sqlite":
                 conn.commit()

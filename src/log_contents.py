@@ -635,8 +635,8 @@ class LogContents:
         start_id, end_id = type_to_id_range.get(selected_type, (1, 4))
         subscription_id = f"s_{random.randint(start_id, end_id)}"
 
-        # DB 업데이트: subscription_status를 'active'로 변경
-        self.db_client.activate_subscription(user.user_id, subscription_id)
+        # DB 업데이트: subscription_status를 'active'로 변경 (로그 발생 시간 기준)
+        self.db_client.activate_subscription(user.user_id, subscription_id, timestamp)
 
         # User 객체도 업데이트
         user.is_subscribed = True
