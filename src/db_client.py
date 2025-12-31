@@ -9,6 +9,7 @@ import random
 import string
 from datetime import date, datetime, timedelta
 import uuid
+import time
 
 
 class DBClient:
@@ -118,68 +119,90 @@ class DBClient:
         """
         신규 유저 생성 (DB INSERT)
 
+        SQLite의 경우 database lock 에러 발생 시 최대 3회 재시도
+
         Returns:
             생성된 user_id
         """
-        with self.get_connection() as conn:
-            cursor = conn.cursor()
+        max_retries = 3
+        retry_delay_base = 0.1  # 초
 
-            # 랜덤 데이터 생성
-            random_suffix = ''.join(random.choices(string.digits, k=6))
-            email = f"G_user_{uuid.uuid4().hex}@ottservice.com"
-            password_hash = ''.join(random.choices(string.hexdigits.lower(), k=64))
+        for attempt in range(max_retries):
+            try:
+                with self.get_connection() as conn:
+                    cursor = conn.cursor()
 
-            names = ["김민준", "이서윤", "박지호", "최수빈", "정예은", "강도윤", "조시우", "윤하은"]
-            cities = ["서울", "부산", "대구", "인천", "광주", "대전", "울산", "경기", "강원", "충북", "충남", "전북", "전남", "경북", "경남", "제주"]
+                    # 랜덤 데이터 생성
+                    random_suffix = ''.join(random.choices(string.digits, k=6))
+                    email = f"G_user_{uuid.uuid4().hex}@ottservice.com"
+                    password_hash = ''.join(random.choices(string.hexdigits.lower(), k=64))
 
-            name = random.choice(names)
-            gender = random.randint(0, 1)  # 0=남성, 1=여성, 2=기타
+                    names = ["김민준", "이서윤", "박지호", "최수빈", "정예은", "강도윤", "조시우", "윤하은"]
+                    cities = ["서울", "부산", "대구", "인천", "광주", "대전", "울산", "경기", "강원", "충북", "충남", "전북", "전남", "경북", "경남", "제주"]
 
-            # 생년월일: 1970~2005년생
-            birth_date = date(random.randint(1970, 2005), random.randint(1, 12), random.randint(1, 28))
-            city = random.choice(cities)
-            if signup_date is None:
-                signup_date = date.today()
+                    name = random.choice(names)
+                    gender = random.randint(0, 1)  # 0=남성, 1=여성, 2=기타
 
-            if self.db_type == "mysql":
-                placeholder = "%s"
-                now_func = "NOW()"
-            else:  # sqlite
-                placeholder = "?"
-                now_func = "datetime('now')"
+                    # 생년월일: 1970~2005년생
+                    birth_date = date(random.randint(1970, 2005), random.randint(1, 12), random.randint(1, 28))
+                    city = random.choice(cities)
+                    if signup_date is None:
+                        signup_date = date.today()
 
-            query = f"""
-                INSERT INTO users (
-                    email, password_hash, name, gender, birth_date,
-                    country, city, signup_date, account_status,
-                    is_adult_verified, push_opt_in, created_at, updated_at
-                )
-                VALUES ({placeholder}, {placeholder}, {placeholder}, {placeholder}, {placeholder},
-                        {placeholder}, {placeholder}, {placeholder}, {placeholder},
-                        {placeholder}, {placeholder}, {now_func}, {now_func})
-            """
+                    if self.db_type == "mysql":
+                        placeholder = "%s"
+                        now_func = "NOW()"
+                    else:  # sqlite
+                        placeholder = "?"
+                        now_func = "datetime('now')"
 
-            cursor.execute(query, (
-                email,
-                password_hash,
-                name,
-                gender,
-                birth_date,
-                'KR',  # country
-                city,
-                signup_date,
-                'active',  # account_status
-                1 if (date.today() - birth_date).days >= 365*19 else 0,  # is_adult_verified (19세 이상)
-                random.choice([0, 1])  # push_opt_in
-            ))
+                    query = f"""
+                        INSERT INTO users (
+                            email, password_hash, name, gender, birth_date,
+                            country, city, signup_date, account_status,
+                            is_adult_verified, push_opt_in, created_at, updated_at
+                        )
+                        VALUES ({placeholder}, {placeholder}, {placeholder}, {placeholder}, {placeholder},
+                                {placeholder}, {placeholder}, {placeholder}, {placeholder},
+                                {placeholder}, {placeholder}, {now_func}, {now_func})
+                    """
 
-            if self.db_type == "sqlite":
-                conn.commit()
+                    cursor.execute(query, (
+                        email,
+                        password_hash,
+                        name,
+                        gender,
+                        birth_date,
+                        'KR',  # country
+                        city,
+                        signup_date,
+                        'active',  # account_status
+                        1 if (date.today() - birth_date).days >= 365*19 else 0,  # is_adult_verified (19세 이상)
+                        random.choice([0, 1])  # push_opt_in
+                    ))
 
-            user_id = cursor.lastrowid  # type: ignore
-            cursor.close()
+                    if self.db_type == "sqlite":
+                        conn.commit()
 
-            return user_id
+                    user_id = cursor.lastrowid  # type: ignore
+                    cursor.close()
+
+                    return user_id
+
+            except sqlite3.OperationalError as e:
+                if "database is locked" in str(e):
+                    if attempt < max_retries - 1:
+                        # 랜덤 백오프: 0.1~0.5초 대기
+                        delay = retry_delay_base * (2 ** attempt) + random.uniform(0, 0.1)
+                        time.sleep(delay)
+                        continue
+                    else:
+                        # 최대 재시도 횟수 초과
+                        print(f"❌ SQLite database lock 에러: {max_retries}회 재시도 실패")
+                        raise
+                else:
+                    # database lock이 아닌 다른 OperationalError는 즉시 raise
+                    raise
     
     
     def get_random_users(self, limit: int) -> List[Dict]:

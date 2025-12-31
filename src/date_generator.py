@@ -29,34 +29,99 @@ class LogDateGenerator:
         print(f"✅ LogDateGenerator 초기화 완료 (timezone: {timezone})")
     
     
-    def calculate_total_logs(
-        self,
-        target_month: str,
-        dau: int,
-        logs_per_user_per_day: int
-    ) -> int:
+    def get_dau_for_date(self, target_date: str) -> int:
         """
-        월별 총 로그 개수 계산
-        
+        특정 날짜의 실제 DAU 계산 (요일별 비율 적용)
+
         Args:
-            target_month: "2025-01" 형식
-            dau: Daily Active Users
-            logs_per_user_per_day: 1인당 일일 로그 발생 수
-        
+            target_date: "2025-12-15" 형식
+
         Returns:
-            해당 월의 총 로그 개수
-        
+            해당 날짜의 실제 DAU
+
         계산식:
-            총 로그 수 = DAU × 1인당 로그 × 월 일수
+            실제 DAU = 기준 DAU × 요일별 비율
+            예: 금요일 = 10 × 0.20 = 2명
         """
-        year, month = map(int, target_month.split('-'))
-        _, days_in_month = calendar.monthrange(year, month)
-        
-        total_logs = dau * logs_per_user_per_day * days_in_month
-        
-        return total_logs
+        year, month, day = map(int, target_date.split('-'))
+        dt = datetime(year, month, day, tzinfo=self.tz)
+        weekday = dt.weekday()  # 0=월요일, 6=일요일
+
+        # 요일별 가중치 로딩
+        day_weights = self._load_day_weights()
+        day_weight = day_weights[weekday]
+
+        # 기준 DAU
+        base_dau = self.config["date_generator"]["dau"]
+
+        # 실제 DAU = 기준 DAU × 요일 가중치
+        actual_dau = int(base_dau * day_weight / (1/7))  # 정규화: 1/7은 균등 분포 기준
+
+        # 최소 1명 보장
+        return max(1, actual_dau)
     
     
+    def generate_timestamps_for_day(
+        self,
+        target_date: str,
+        total_logs: int
+    ) -> list:
+        """
+        특정 일자의 타임스탬프 생성 (Multiprocess 모드용)
+        기존 generate_timestamps() 로직을 재사용
+
+        Args:
+            target_date: "2025-12-15" 형식
+            total_logs: 해당 일자에 생성할 총 로그 개수
+
+        Returns:
+            datetime 객체 리스트 (시간 순서대로 정렬됨)
+        """
+        year, month, day = map(int, target_date.split('-'))
+
+        # 시간대별 가중치 로딩 (기존 로직 재사용)
+        hour_weights = self._load_hour_weights()
+
+        # 시간대별 타임스탬프 생성
+        all_hours = []
+        weights = []
+
+        for hour in range(24):
+            hour_weight = hour_weights[hour]
+            if hour_weight > 0:
+                all_hours.append(hour)
+                weights.append(hour_weight)
+
+        # 가중치 정규화
+        total_weight = sum(weights)
+        normalized_weights = [w / total_weight for w in weights]
+
+        # total_logs 개수만큼 시간대 샘플링
+        sampled_hours = random.choices(
+            all_hours,
+            weights=normalized_weights,
+            k=total_logs
+        )
+
+        # 분/초까지 포함한 완전한 타임스탬프 리스트 생성
+        full_timestamps = []
+        for hour in sampled_hours:
+            minute = random.randint(0, 59)
+            second = random.randint(0, 59)
+            microsecond = random.randint(0, 999999)
+
+            timestamp = datetime(
+                year, month, day, hour, minute, second, microsecond,
+                tzinfo=self.tz
+            )
+            full_timestamps.append(timestamp)
+
+        # 시간 순서대로 정렬
+        full_timestamps.sort()
+
+        return full_timestamps
+
+
     def generate_now(self) -> datetime:
         """
         현재 시간 반환 (Streaming 모드용)

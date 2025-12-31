@@ -5,19 +5,22 @@
 timezone = "Asia/Seoul"
 # generation_mode 옵션:
 #   - "batch": 로컬/S3 파일 저장 (시간별 배치)
+#   - "batch-multiprocess": 로컬/S3 파일 저장 (일별 병렬 처리)
 #   - "streaming-single": Kinesis 단일 메시지 전송 (put_record)
 #   - "streaming-batch": Kinesis 배치 메시지 전송 (put_records)
-generation_mode = "batch"
-target_months = ["2025-12"] # 3달치생성시 ["2025-09", "2025-10", "2025-11"]
+generation_mode = "batch-multiprocess"
+target_months = ["2025-12"] # 월 단위: ["2025-09", "2025-10", "2025-11"]
+target_dates = ["2025-12-19", "2025-12-20", "2025-12-21", "2025-12-22", "2025-12-23", "2025-12-24", "2025-12-25", "2025-12-26", "2025-12-27", "2025-12-28", "2025-12-29", "2025-12-30", "2025-12-31"]  # 일별 지정 (target_dates가 있으면 target_months 무시)
 target_mps = 0  # 0이면 제한 없음
-
+max_workers = 13  # batch-multiprocess 모드 전용: 동시 실행 프로세스 수 (CPU 코어 수 기준, 기본값: cpu_count())
+                 # Intel i7-12700 (성능 코어 8개 + 효율 코어 4개 = 총 12코어 20쓰레드)
 
 # ============================================================
 # [database] - DBClient 객체에서 사용
 # ============================================================
 [database]
 # DB 타입 선택: "mysql" (AWS RDS) 또는 "sqlite" (Mock DB)
-db_type = "sqlite"
+db_type = "mysql"
 
 # SQLite 설정 (db_type = "sqlite"일 때 사용)
 sqlite_db_path = "../db/ott_test.db"
@@ -27,18 +30,21 @@ sqlite_db_path = "../db/ott_test.db"
 # [date_generator] - LogDateGenerator 객체에서 사용
 # ============================================================
 [date_generator]
-dau = 12000
-logs_per_user_per_day = 50
+dau = 12000                    # 기준 DAU (월요일 기준, 요일별 비율 적용하여 실제 DAU 결정)
+daily_total_logs = 600000      # 하루 전체 로그 발생 수 (고정값)
 
-# 요일별 로그 발생 비율 (합계 = 1.0)
+# 요일별 DAU 비율 (합계 = 1.0)
+# 이 비율에 따라 실제 DAU가 결정됩니다.
+# 예: 월요일 = dau * 0.10 = 10 * 0.10 = 1명
+#     금요일 = dau * 0.20 = 10 * 0.20 = 2명
 [date_generator.day_of_week_ratio]
 monday = 0.10
-tuesday = 0.10
+tuesday = 0.09
 wednesday = 0.13
 thursday = 0.12
 friday = 0.20
 saturday = 0.17
-sunday = 0.18
+sunday = 0.19
 
 # 시간대별 로그 발생 비율 (합계 = 1.0)
 [date_generator.hour_distribution]
@@ -68,7 +74,7 @@ sunday = 0.18
 # ============================================================
 [user]
 # 신규 유저 생성 비율
-new_user_ratio = 0.09  # 2%
+new_user_ratio = 0.000001  # 5%
 
 # ============================================================
 # [user_activity] - 유저 활성도 등급 설정
@@ -372,6 +378,7 @@ aws_profile = "team"  # AWS CLI Profile 이름 (예: "default", "my-profile"). �
 
 # AWS Parameter Store 설정 (파티션 키 설정을 위한 파라미터)
 partition_key_parameter_name = "/kinesis/partition-key"  # Parameter Store에 저장된 파티션 키 설정 경로 (값: 로그의 필드명. 예: "user_id", "timestamp", "event_category" 등)
+op_level_parameter_name = "/kinesis/op-level"  # Kinesis 운영 레벨 (kinesis-normal: 모든 로그 전송, kinesis-high: subscription-start/stop만 전송)
 
 # Kinesis 배치 전송 설정 (generation_mode = "streaming-batch"일 때 사용)
 batch_size = 501  # 배치당 최대 레코드 수 (Kinesis API 제한: 최대 500개)

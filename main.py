@@ -1,6 +1,7 @@
 import time
 import toml
 from datetime import datetime
+from multiprocessing import Process, cpu_count, Queue
 
 from src.db_client import DBClient
 from src.date_generator import LogDateGenerator
@@ -64,6 +65,15 @@ def main():
             log_contents=log_contents,
             log_sink=log_sink
         )
+
+    elif generation_mode == "batch-multiprocess":
+        # ========== 4-2. Batch Multiprocess 모드 실행 ==========
+        run_batch_multiprocess_mode(config)
+        # 멀티프로세스는 자체적으로 모듈을 초기화하므로 여기서는 종료 처리만 수행
+        print("\n" + "=" * 80)
+        print("✅ 로그 생성기 종료")
+        print("=" * 80)
+        return  # 종료 처리 스킵
 
     elif generation_mode in ["streaming-single", "streaming-batch"]:
         # ========== 5. Streaming 모드 실행 ==========
@@ -201,6 +211,226 @@ def run_batch_mode(
             print(f"   평균 MPS: {log_count / total_elapsed:.1f}")
 
 
+
+
+def run_batch_multiprocess_mode(config: dict):
+    """
+    Batch Multiprocess 모드 실행
+
+    각 일(day)별로 프로세스를 생성하여 병렬로 로그 생성
+    - 1일 = 1 프로세스
+    - 동시 실행 프로세스 수는 CPU 코어 수 기반 제어
+    """
+    import calendar
+    from datetime import datetime
+
+    # Config 파일 경로 (멀티프로세스에서는 객체 전달 불가, 경로만 전달)
+    config_path = "config/config.toml"
+
+    max_workers = config["global"].get("max_workers", cpu_count())
+
+    print(f"\n🔥 Batch Multiprocess 모드")
+    print(f"   최대 동시 프로세스: {max_workers}개")
+    print(f"   CPU 코어 수: {cpu_count()}개\n")
+
+    total_start_time = time.time()
+
+    # 프로세스 간 로그 수 집계용 Queue
+    log_count_queue = Queue()
+
+    # target_dates가 있으면 우선 사용, 없으면 target_months 사용
+    target_dates = config["global"].get("target_dates", [])
+
+    if target_dates:
+        # 일별 지정 모드
+        print("\n" + "=" * 80)
+        print(f"📅 일별 지정 모드: {len(target_dates)}일 생성")
+        print("=" * 80 + "\n")
+
+        print(f"📊 총 {len(target_dates)}일")
+        print(f"   병렬 처리: 최대 {max_workers}개 프로세스 동시 실행\n")
+
+        # 프로세스 풀 관리
+        active_processes = []
+        completed_days = 0
+
+        for target_date in target_dates:
+            # 최대 프로세스 수 대기
+            while len(active_processes) >= max_workers:
+                # 완료된 프로세스 제거
+                for proc in active_processes[:]:
+                    if not proc.is_alive():
+                        proc.join()
+                        active_processes.remove(proc)
+                        completed_days += 1
+                        print(f"   ✅ 완료: {completed_days}/{len(target_dates)}일")
+
+                time.sleep(0.1)  # CPU 사용률 감소
+
+            # 새 프로세스 시작
+            process = Process(
+                target=process_single_day,
+                args=(config_path, target_date, log_count_queue)
+            )
+            process.start()
+            active_processes.append(process)
+            print(f"   🚀 시작: {target_date} (프로세스 {len(active_processes)}/{max_workers})")
+
+        # 남은 프로세스 모두 완료 대기
+        for proc in active_processes:
+            proc.join()
+            completed_days += 1
+            print(f"   ✅ 완료: {completed_days}/{len(target_dates)}일")
+
+        print(f"\n✅ 일별 로그 생성 완료!")
+
+    else:
+        # 월별 지정 모드 (기존 로직)
+        target_months = config["global"]["target_months"]
+
+        for month in target_months:
+            print("\n" + "=" * 80)
+            print(f"📅 {month} 로그 생성 시작 (멀티프로세스)")
+            print("=" * 80 + "\n")
+
+            # 해당 월의 일수 계산
+            year, month_num = map(int, month.split('-'))
+            days_in_month = calendar.monthrange(year, month_num)[1]
+
+            print(f"📊 총 {days_in_month}일")
+            print(f"   병렬 처리: 최대 {max_workers}개 프로세스 동시 실행\n")
+
+            # 일별 작업 목록
+            day_tasks = [(year, month_num, day) for day in range(1, days_in_month + 1)]
+
+            # 프로세스 풀 관리 (max_workers 개수만큼만 동시 실행)
+            active_processes = []
+            completed_days = 0
+
+            for year_val, month_val, day_val in day_tasks:
+                # 최대 프로세스 수 대기
+                while len(active_processes) >= max_workers:
+                    # 완료된 프로세스 제거
+                    for proc in active_processes[:]:
+                        if not proc.is_alive():
+                            proc.join()
+                            active_processes.remove(proc)
+                            completed_days += 1
+                            print(f"   ✅ 완료: {completed_days}/{days_in_month}일")
+
+                    time.sleep(0.1)  # CPU 사용률 감소
+
+                # 새 프로세스 시작
+                target_date = f"{year_val}-{month_val:02d}-{day_val:02d}"
+                process = Process(
+                    target=process_single_day,
+                    args=(config_path, target_date, log_count_queue)  # Queue 추가
+                )
+                process.start()
+                active_processes.append(process)
+                print(f"   🚀 시작: {target_date} (프로세스 {len(active_processes)}/{max_workers})")
+
+            # 남은 프로세스 모두 완료 대기
+            for proc in active_processes:
+                proc.join()
+                completed_days += 1
+                print(f"   ✅ 완료: {completed_days}/{days_in_month}일")
+
+            print(f"\n✅ {month} 로그 생성 완료!")
+
+    total_elapsed = time.time() - total_start_time
+
+    # Queue에서 모든 로그 수 집계
+    total_logs_generated = 0
+    while not log_count_queue.empty():
+        total_logs_generated += log_count_queue.get()
+
+    print(f"\n⏱️  전체 소요 시간: {total_elapsed:.1f}초")
+    print(f"📊 전체 생성 로그 수: {total_logs_generated:,}개")
+
+
+def process_single_day(config_path: str, target_date: str, log_count_queue=None):
+    """
+    단일 일자의 로그 생성 (프로세스별 실행)
+
+    Args:
+        config_path: config 파일 경로 (Windows 멀티프로세싱에서 config 객체는 pickle 불가능하므로 경로로 전달)
+        target_date: 대상 날짜 (YYYY-MM-DD)
+        log_count_queue: 로그 수 집계용 Queue (optional)
+    """
+    # 각 프로세스에서 독립적으로 config 로드 (pickle 이슈 해결)
+    config = toml.load(config_path)
+
+    # 프로세스별로 독립적인 모듈 초기화
+    db_client = DBClient(config)
+    db_client.load_contents_cache()
+
+    date_generator = LogDateGenerator(config)
+    user_selector = UserSelector(config, db_client, date_generator)
+    user_event_controller = UserEventController(config)
+    log_contents = LogContents(config, db_client)
+    log_sink = LogSink(config)
+
+    # DAU 및 1인당 로그 발생 수
+    # 해당 일자의 총 로그 개수 (고정값)
+    daily_total_logs = config["date_generator"]["daily_total_logs"]
+
+    # 해당 일자의 타임스탬프 생성
+    year, month, day = map(int, target_date.split('-'))
+    start_datetime = datetime(year, month, day, 0, 0, 0)
+    end_datetime = datetime(year, month, day, 23, 59, 59)
+
+    # 타임스탬프 생성 (해당 일자만)
+    timestamps = date_generator.generate_timestamps_for_day(target_date, daily_total_logs)
+
+    log_count = 0
+
+    # 각 타임스탬프 처리
+    for timestamp in timestamps:
+        # Stage 2: 유저 선택
+        user, current_state = user_selector.select_user(timestamp)
+
+        # Stage 3: 상태 기반 다음 액션 결정
+        event_type, next_state, additional_data = user_event_controller.select_event(
+            user=user,
+            current_state=current_state,
+            timestamp=timestamp
+        )
+
+        # Stage 4: 로그 내용 생성
+        log_event = log_contents.generate(
+            user=user,
+            event_type=event_type,
+            timestamp=timestamp,
+            additional_data=additional_data
+        )
+
+        # 상태 업데이트
+        user_selector.update_user_state(user, next_state)
+
+        # Stage 5: 로그 출력
+        if log_event:
+            if isinstance(log_event, tuple):
+                logs, pattern_end_time = log_event
+                user.blocked_until = pattern_end_time
+                for single_log in logs:
+                    log_sink.write(single_log)
+                    log_count += 1
+            elif isinstance(log_event, list):
+                for single_log in log_event:
+                    log_sink.write(single_log)
+                    log_count += 1
+            else:
+                log_sink.write(log_event)
+                log_count += 1
+
+    # 종료 처리
+    log_sink.close()
+    db_client.close()
+
+    # Queue에 로그 수 전달 (멀티프로세스 집계용)
+    if log_count_queue is not None:
+        log_count_queue.put(log_count)
 
 
 def run_streaming_mode(

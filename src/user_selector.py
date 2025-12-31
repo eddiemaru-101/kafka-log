@@ -170,23 +170,33 @@ class UserSelector:
 
     def _load_daily_users(self, target_date: date):
         """
-        일별 활성 유저 로드 (DB에서 DAU만큼 랜덤 선택)
+        일별 활성 유저 로드 (요일별 DAU 반영하여 DB에서 랜덤 선택)
 
         Args:
             target_date: 대상 날짜
 
         로직:
         1. daily_users 풀 초기화
-        2. DB에서 DAU만큼 유저 랜덤 조회
-        3. User 객체 생성 후 daily_users에 추가
+        2. 요일별 실제 DAU 계산 (date_generator.get_dau_for_date())
+        3. DB에서 계산된 DAU만큼 유저 랜덤 조회
+        4. User 객체 생성 후 daily_users에 추가
         """
         print(f"\n📅 {target_date} 일별 유저 로드 중...")
 
         # 풀 초기화
         self.daily_users.clear()
 
-        # DB에서 DAU만큼 랜덤 유저 가져오기
-        users_data = self.db_client.get_random_users(limit=self.dau)
+        # 요일별 실제 DAU 계산
+        target_date_str = target_date.strftime("%Y-%m-%d")
+        if self.date_generator:
+            actual_dau = self.date_generator.get_dau_for_date(target_date_str)
+        else:
+            actual_dau = self.dau  # date_generator가 없으면 기본 DAU 사용
+
+        print(f"   요일별 DAU: {actual_dau}명 (기준 DAU: {self.dau}명)")
+
+        # DB에서 실제 DAU만큼 랜덤 유저 가져오기
+        users_data = self.db_client.get_random_users(limit=actual_dau)
         # [ {'user_id': 10231, 'is_subscribed': 1}, 
         #   {'user_id': 48752, 'is_subscribed': 0}, 
         #   {'user_id': 33109, 'is_subscribed': 1}...  ]

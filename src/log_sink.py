@@ -63,6 +63,7 @@ class LogSink:
 
         # AWS Parameter Store 설정
         self.partition_key_parameter_name = sink_config.get("partition_key_parameter_name", "/kinesis/partition-key")
+        self.op_level_parameter_name = sink_config.get("op_level_parameter_name", "/kinesis/op-level")
 
         # Kinesis 재시도 설정
         self.max_retries = sink_config.get("max_retries", 3)
@@ -84,9 +85,6 @@ class LogSink:
                 # Profile 미지정 시 기본 인증 방법 사용 (환경 변수, IAM Role 등)
                 self.kinesis_client = boto3.client('kinesis', region_name=self.kinesis_region)
                 self.ssm_client = boto3.client('ssm', region_name=self.kinesis_region)
-
-            # Parameter Store에서 파티션 키 타입 가져오기
-            self.partition_key_type = self._get_partition_key_from_parameter_store()
 
         # 시간별 오프셋 카운터 (파일명용)
         self.hourly_offsets: Dict[str, int] = defaultdict(int)
@@ -115,7 +113,8 @@ class LogSink:
         elif self.sink_type == "kinesis":
             print(f"   Kinesis Stream: {self.kinesis_stream_name}")
             print(f"   Kinesis Region: {self.kinesis_region}")
-            print(f"   Partition Key Type: {self.partition_key_type}")
+            print(f"   Partition Key Parameter: {self.partition_key_parameter_name} (매 전송마다 조회)")
+            print(f"   Op Level Parameter: {self.op_level_parameter_name} (매 전송마다 조회)")
             if self.mode == "streaming-batch":
                 print(f"   Batch Size: {self.batch_size}")
                 print(f"   Batch Timeout: {self.batch_timeout_ms}ms")
@@ -143,7 +142,7 @@ class LogSink:
                 print(f"⚠️  파티션 키 필드가 비어있습니다. 기본값(user_id) 사용")
                 return "user_id"
 
-            print(f"✅ Parameter Store에서 파티션 키 필드 가져오기 성공: {partition_key_field}")
+            #print(f"✅ Parameter Store에서 파티션 키 필드 가져오기 성공: {partition_key_field}")
             return partition_key_field
 
         except ClientError as e:
@@ -158,10 +157,74 @@ class LogSink:
             return "user_id"
 
 
+    def _get_op_level_from_parameter_store(self) -> str:
+        """
+        AWS Parameter Store에서 운영 레벨 가져오기
+
+        Returns:
+            운영 레벨 (kinesis-normal 또는 kinesis-high)
+        """
+        if self.ssm_client is None:
+            return "kinesis-normal"
+
+        try:
+            response = self.ssm_client.get_parameter(
+                Name=self.op_level_parameter_name
+            )
+            op_level = response['Parameter']['Value'].strip()
+
+            if not op_level:
+                return "kinesis-normal"
+
+            return op_level
+
+        except ClientError as e:
+            error_code = e.response.get('Error', {}).get('Code', '')
+            if error_code == 'ParameterNotFound':
+                print(f"⚠️  Parameter Store에 파라미터가 없습니다: {self.op_level_parameter_name}. 기본값(kinesis-normal) 사용")
+            else:
+                print(f"⚠️  Op Level 조회 실패: {e}. 기본값(kinesis-normal) 사용")
+            return "kinesis-normal"
+        except Exception as e:
+            print(f"⚠️  예상치 못한 오류: {e}. 기본값(kinesis-normal) 사용")
+            return "kinesis-normal"
+
+
+    def _should_send_log(self, log_event: Dict[str, Any], op_level: str) -> bool:
+        """
+        운영 레벨에 따라 로그 전송 여부 결정
+
+        Args:
+            log_event: 로그 딕셔너리
+            op_level: 운영 레벨 (kinesis-normal 또는 kinesis-high)
+
+        Returns:
+            True: 전송, False: 스킵
+        """
+        # kinesis-normal이면 모든 로그 전송
+        if op_level == "kinesis-normal":
+            return True
+
+        # kinesis-high이면 subscription-start, subscription-stop만 전송
+        if op_level == "kinesis-high":
+            event_category = log_event.get("event_category")
+            event_type = log_event.get("event_type")
+            # event_category=4(SUBSCRIPTION) & event_type=4(START) 또는 event_type=5(STOP)인 경우만 전송
+            if event_category == 4 and event_type in [4, 5]:
+                return True
+            else:
+                return False
+
+        # 알 수 없는 op_level이면 기본값으로 모든 로그 전송
+        return True
+
+
     def _get_partition_key(self, log_event: Dict[str, Any]) -> str:
         """
         로그 이벤트에서 파티션 키 추출
-        partition_key_type 설정에 따라 지정된 필드를 파티션 키로 사용
+
+        Kinesis 모드: Parameter Store에서 최신 파티션 키 필드명을 가져와서 사용
+        Batch 모드: 이 메서드는 호출되지 않음
 
         Args:
             log_event: 로그 딕셔너리
@@ -169,12 +232,19 @@ class LogSink:
         Returns:
             파티션 키 문자열
         """
-        # partition_key_type 필드의 값을 가져옴
-        partition_value = log_event.get(self.partition_key_type)
+        # Kinesis 모드에서만 Parameter Store 조회
+        if self.sink_type == "kinesis":
+            partition_key_field = self._get_partition_key_from_parameter_store()
+        else:
+            # batch/s3 모드에서는 기본값 사용 (호출되지 않아야 하지만 안전장치)
+            partition_key_field = "user_id"
+
+        # 해당 필드의 값을 파티션 키로 사용
+        partition_value = log_event.get(partition_key_field)
 
         # 값이 없으면 기본값 사용
         if partition_value is None:
-            print(f"⚠️  로그에 '{self.partition_key_type}' 필드가 없습니다. 기본값(default) 사용")
+            print(f"⚠️  로그에 '{partition_key_field}' 필드가 없습니다. 기본값(default) 사용")
             return "default"
 
         return str(partition_value)
@@ -422,7 +492,15 @@ class LogSink:
             return
 
         try:
-            # Parameter Store 설정에 따라 파티션 키 결정 (user_id 또는 timestamp)
+            # Parameter Store에서 운영 레벨 확인
+            op_level = self._get_op_level_from_parameter_store()
+
+            # 운영 레벨에 따라 로그 전송 여부 결정
+            if not self._should_send_log(log_event, op_level):
+                # kinesis-high 모드에서 필터링된 로그는 스킵
+                return
+
+            # Parameter Store 설정에 따라 파티션 키 결정
             partition_key = self._get_partition_key(log_event)
 
             # JSON을 바이트로 변환
@@ -455,10 +533,18 @@ class LogSink:
             return
 
         try:
+            # Parameter Store에서 운영 레벨 확인
+            op_level = self._get_op_level_from_parameter_store()
+
             # put_records 요청 준비
             records = []
             for log_event in self.kinesis_batch_buffer:
-                # Parameter Store 설정에 따라 파티션 키 결정 (user_id 또는 timestamp)
+                # 운영 레벨에 따라 로그 전송 여부 결정
+                if not self._should_send_log(log_event, op_level):
+                    # kinesis-high 모드에서 필터링된 로그는 스킵
+                    continue
+
+                # Parameter Store 설정에 따라 파티션 키 결정
                 partition_key = self._get_partition_key(log_event)
                 data = json.dumps(log_event, ensure_ascii=False).encode('utf-8')
 
@@ -466,6 +552,12 @@ class LogSink:
                     'Data': data,
                     'PartitionKey': partition_key
                 })
+
+            # 필터링 결과 전송할 로그가 없으면 스킵
+            if not records:
+                print(f"⚠️  kinesis-high 모드: 모든 로그가 필터링되어 전송하지 않음")
+                self.kinesis_batch_buffer.clear()
+                return
 
             # Kinesis로 배치 전송
             response = self.kinesis_client.put_records(
